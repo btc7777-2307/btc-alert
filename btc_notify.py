@@ -6,6 +6,7 @@ GitHub Actions가 몇 분~30분마다 실행한다. 매번 4시간봉으로 규�
   TELEGRAM_CHAT_ID  받을 채팅 id (없으면 봇에게 최근 24시간 안에 말을 건 채팅을 찾아 사용)
 보낸 신호와 하루 한 번 상태 알림 기록은 state.json에 남겨 같은 알림을 두 번 보내지 않는다.
 """
+import calendar
 import json
 import math
 import os
@@ -24,6 +25,9 @@ BAR_MS = bs.TF_MS[TF]
 # 이보다 오래된 일은 처음 실행할 때 보내지 않고 기록만 (실행이 늦어져도 놓치지 않을 만큼 넉넉히)
 LOOKBACK_MS = 3 * BAR_MS
 HEARTBEAT_HOUR_KST = 9
+# 누적 성적을 세기 시작한 날 (텔레그램 알림을 처음 켠 날, 한국 시간). 이 시각 뒤에 마감한 봉의 신호부터 센다
+TRACK_FROM_MS = (calendar.timegm(time.strptime("2026-10-25", "%Y-%m-%d")) - KST) * 1000
+CALENDAR_FILE = os.path.join(os.path.dirname(os.path.abspath(__file__)), "calendar.json")
 NAMES = {1: "상승", -1: "하락", 0: "횡보"}
 
 
@@ -267,6 +271,40 @@ def briefing_notes(now_ms, hours=24):
     return (["", "📰 오늘 아침 브리핑 참고"] + out) if out else []
 
 
+def calendar_notes(now_ms, hours=24):
+    """calendar.json의 큰 일정(금리 결정·물가·고용·대형 옵션 만기) 중 앞으로 hours시간 안의 것."""
+    try:
+        evs = json.load(open(CALENDAR_FILE)).get("events", [])
+    except (FileNotFoundError, json.JSONDecodeError):
+        return []
+    from datetime import datetime
+    out = []
+    for ev in evs:
+        try:
+            t = datetime.fromisoformat(ev["time_kst"]).timestamp() * 1000
+        except (KeyError, ValueError):
+            continue
+        if 0 <= t - now_ms <= hours * 3.6e6:
+            out.append(f"⚠ {kst(t)} {ev['name']}")
+    if not out:
+        return []
+    return ["", f"⚠ {hours}시간 안에 큰 일정이 있어요"] + out + ["→ 발표 전후로 크게 흔들릴 수 있어요. 손절은 꼭 같이 걸어 두기"]
+
+
+def record_line(ind, trades, upto_k):
+    """알림을 켠 뒤(TRACK_FROM_MS) 끝난 거래들의 누적 성적 한 줄. upto_k 봉까지 끝난 거래만 센다."""
+    seed, rk, _, _ = settings()
+    done = [t for t in trades if t.get("state") == "closed" and t["exit_k"] <= upto_k
+            and ind["ts"][t["sig_k"]] + BAR_MS > TRACK_FROM_MS]
+    if not done:
+        return ""
+    money = [t["r"] * seed * rk for t in done]
+    win = sum(m > 0 for m in money)
+    total = sum(money)
+    return (f"📊 지금까지 성적 ({kst(TRACK_FROM_MS, '%m/%d')} 알림 시작 이후 {len(done)}번): "
+            f"수익 {win}번 · 손절 {len(done) - win}번 · 합계 {usd(total, True)} ({pct_of(total, seed)})")
+
+
 def signal_message(ind, t):
     k, d, e = t["sig_k"], t["d"], t["entry"]
     a = ind["atr"][k]
@@ -277,12 +315,13 @@ def signal_message(ind, t):
         *why_lines(ind, k, d),
         "",
         *order_summary(e, d, stg.STOP_ATR * a, a),
+        *calendar_notes(time.time() * 1000),
         *briefing_notes(time.time() * 1000),
         "※ 참고용이에요. 주문은 직접 판단하세요.",
     ])
 
 
-def event_message(ind, t, kind, m, px):
+def event_message(ind, t, kind, m, px, trades=()):
     d, e, risk = t["d"], t["entry"], t["risk"]
     side = "롱" if d == 1 else "숏"
     p = plan(e, risk)
@@ -314,11 +353,17 @@ def event_message(ind, t, kind, m, px):
         ])
     if kind == "exit":
         money = money_at(t, px)
-        return "\n".join([
+        lines = [
             f"{'✅' if money > 0 else '❌'} 4️⃣ {side} 끝 · {fmt(px)}에서 손절선에 닿아 정리",
             f"결과 {usd(money, True)} ({pct_of(money, seed)}) · {'추가 진입 포함' if t.get('added') else '①만 진입'}{' · 30% 익절 포함' if t.get('tp') else ''} · 4시간봉 {m - t['entry_k'] + 1}개 동안",
             "포지션 목록에서 다 정리됐는지 확인 · 남아 있으면 시장가로 전부 정리",
-        ])
+        ]
+        rec = record_line(ind, trades, m)
+        if rec:
+            lines += ["", rec]
+            if money <= 0:
+                lines.append("손절은 이 전략에서 자주 나와요. 가끔 크게 먹는 판이 메워 주니 다음 신호도 그대로 따라가기")
+        return "\n".join(lines)
     return ""
 
 
@@ -385,7 +430,7 @@ def main():
                     st["sent"].append(key)
                     continue
                 st["trail_sent"][tkey] = px
-            text = signal_message(ind, t) if kind == "signal" else event_message(ind, t, kind, m, px)
+            text = signal_message(ind, t) if kind == "signal" else event_message(ind, t, kind, m, px, trades)
             send(st, text)
             st["sent"].append(key)
             sent_any = True
@@ -393,6 +438,10 @@ def main():
     today = kst(now_ms, "%Y-%m-%d")
     if st.get("heartbeat") != today and int(kst(now_ms, "%H")) >= HEARTBEAT_HOUR_KST:
         lines = [f"✅ 알림 정상 작동 · {kst(now_ms)}", f"현재가 {fmt(cs[-1][4])}", status_line(ind, trades)]
+        rec = record_line(ind, trades, len(ind["c"]) - 1)
+        if rec:
+            lines.append(rec)
+        lines += calendar_notes(now_ms)
         if os.environ.get("DASHBOARD_URL"):
             lines.append(f"신호판: {os.environ['DASHBOARD_URL']}")
         send(st, "\n".join(lines))

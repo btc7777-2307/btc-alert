@@ -1513,7 +1513,7 @@ async function loadBriefing() {
     }));
     fill("brief-risks", b.risks || []);
     const v = b.crypto_view || {};
-    $("brief-view").textContent = v.bias ? `${v.bias} · ${v.reason || ""}${v.invalidate ? " · 틀렸다고 볼 조건: " + v.invalidate : ""}` : "확인 불가";
+    $("brief-view").textContent = v.bias ? `${v.bias} · ${v.reason || ""}${v.invalidate ? " · 방향 바뀌는 가격: " + v.invalidate : ""}` : "확인 불가";
     $("brief-text").textContent = b.text || "";
   } catch (e) {}
 }

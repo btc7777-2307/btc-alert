@@ -377,6 +377,17 @@ function stratSignal(ind, k) {
   return 0;
 }
 
+// 다음 신호가 나오는 가격: 진행 중인 4시간봉이 long 위로 마감하면 롱, short 아래로 마감하면 숏.
+// EMA200도 마감 가격에 따라 움직이지만, '마감가 > 새 EMA200'은 '마감가 > 직전 봉 EMA200'과 같은 조건이라 직전 봉 값으로 정확하다.
+// 포지션이 있거나 이번 봉에서 막 끝났으면 규칙상 이번 봉에는 새 신호가 없어 null.
+function entryLevels(ind) {
+  const n = ind.c.length, last = state.trades[state.trades.length - 1];
+  if (n < 212 || state.cur || (last && last.exitK === n - 1)) return null;
+  const e = ind.e200[n - 2];
+  const hi = maxR(ind.h, n - 1 - BREAK_N, n - 1), lo = minR(ind.l, n - 1 - BREAK_N, n - 1);
+  return { long: Math.max(hi, e), short: Math.min(lo, e), longBy: e > hi ? "EMA200" : "20봉 최고가", shortBy: e < lo ? "EMA200" : "20봉 최저가" };
+}
+
 // 처음부터 규칙대로 거래를 재현. live면 마지막 봉은 진행 중으로 보고 손절·추가 판정만 한다.
 function replay(ind, live = true) {
   const n = ind.c.length, last = live ? n - 2 : n - 1, out = [];
@@ -610,6 +621,7 @@ function cardSkeleton(s) {
       <span class="sync-note">${cloud ? "그린 선: 텔레그램 기기끼리 동기화" : "그린 선: 이 기기에만 저장 (텔레그램에서 열면 동기화)"}</span>
     </div>
     <div class="chart-legend num" data-legend><span class="lg-e200">EMA200</span><span class="lg-dc">돈치안 20</span><span class="good">▲ 롱</span><span class="bad">▼ 숏</span><span class="muted ohlc" data-ohlc>두 손가락으로 확대·축소, 좌우로 끌어 이동</span></div>
+    <div class="chart-legend num" data-entry></div>
     <div class="chart-wrap"><div class="chart" data-chart></div><button type="button" class="chart-reset" data-reset>차트 초기화</button><div class="tool-hint" data-hint></div>
       <div class="draw-bar" data-drawbar hidden><span data-drawname></span><button type="button" data-act="home" hidden>처음 위치로</button><button type="button" data-act="lock">잠금</button><button type="button" data-act="del">삭제</button><button type="button" data-act="close" aria-label="선택 해제">닫기</button></div></div>
     <div class="chart-legend num sub"><span>아래 창: RSI(14) · MACD(12,26,9)</span></div>
@@ -1057,9 +1069,13 @@ function drawChart(s) {
   }
   c.markers.setMarkers(marks.sort((a, b) => a.time - b.time));
 
-  // 지금 거래의 진입·손절·추가 진입·청산가 (점선, 바뀔 때만 다시 그림)
-  const cur = state.cur;
-  const key = cur ? `${cur.ts}|${cur.stop}|${cur.added}|${settings.lev}` : "";
+  // 포지션이 없으면 다음 롱·숏 신호 가격(실선), 있으면 지금 거래의 진입·손절·추가 진입·청산가(점선). 바뀔 때만 다시 그림
+  const cur = state.cur, lv = entryLevels(state.inds[MAIN_TF]);
+  const now = state.ctx ? state.ctx.price : ind.c[n - 1], gap = px => `지금보다 ${sp((px / now - 1) * 100)}%`;
+  $("card-" + s.key).querySelector("[data-entry]").innerHTML = lv
+    ? `<span class="good">▲ 4시간봉이 ${fmt0(lv.long)} 위로 마감하면 롱 (${lv.longBy} 선, ${gap(lv.long)})</span><span class="bad">▼ ${fmt0(lv.short)} 아래로 마감하면 숏 (${lv.shortBy} 선, ${gap(lv.short)})</span><span>닿기만 하면 신호가 아니에요</span>`
+    : `<span>${cur ? "지금 거래가 끝나면" : "다음 4시간봉부터"} 새 롱·숏 신호선이 다시 나와요</span>`;
+  const key = cur ? `${cur.ts}|${cur.stop}|${cur.added}|${settings.lev}` : lv ? `${lv.long}|${lv.short}` : "";
   if (key !== c.focusKey) {
     c.lines.forEach(l => c.candles.removePriceLine(l)); c.lines = [];
     if (cur) {
@@ -1069,6 +1085,9 @@ function drawChart(s) {
       const items = [[cur.stop, short, "❌ 손절"], [cur.entry, tokenColor("--muted"), "1️⃣ 진입"], [liqPx, tokenColor("--wait"), `강제 청산 ${useLev}배`]];
       if (!cur.added) items.push([cur.addPx, tokenColor("--accent"), "2️⃣ 추가 진입 (수익 중)"]);
       for (const [price, color, title] of items) c.lines.push(c.candles.createPriceLine({ price, color, title, lineWidth: 1, lineStyle: dash, axisLabelVisible: true }));
+    } else if (lv) {
+      for (const [price, color, title] of [[lv.long, long, "▲ 위로 마감하면 롱"], [lv.short, short, "▼ 아래로 마감하면 숏"]])
+        c.lines.push(c.candles.createPriceLine({ price, color, title, lineWidth: 2, lineStyle: window.LightweightCharts.LineStyle.Solid, axisLabelVisible: true }));
     }
     c.focusKey = key;
   }
